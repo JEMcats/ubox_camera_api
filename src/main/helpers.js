@@ -10,12 +10,24 @@ function logDebug(message, data) {
 }
 
 // HMAC SHA-1 with Base64 Encoding
+// The real ubox Android app (confirmed by capturing its actual login traffic) uses a
+// URL-safe base64 alphabet (+/ replaced with -_), then replaces the trailing "=" padding
+// character with a comma. This previously did neither correctly: it kept the standard
+// alphabet's "+"/"/" characters, and blindly replaced whatever the *last* character
+// happened to be rather than specifically the padding -- for a password whose hash
+// contains a "+" or "/", that produces a value that doesn't match what the server expects,
+// while a hash with neither character coincidentally still worked. That's why this bug was
+// intermittent: some accounts' passwords happened to hash to something without +/ in it.
 function hmacSha1Base64(data) {
     var hash = sha1.hmac.array('', data);
-    var base_hash = Buffer.from(hash).toString('base64');
-    // Replace the last character with a comma
-    const modifiedSignature =  base_hash.replace(/.$/, ',');
-    
+    var base_hash = Buffer.from(hash).toString('base64')
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_');
+    // Replace the trailing "=" padding character with a comma (not just "whatever the last
+    // character is" -- base64url without padding is a different length and this must not
+    // eat a real data character).
+    const modifiedSignature = base_hash.replace(/=$/, ',');
+
     return modifiedSignature;
 }
 
@@ -58,11 +70,19 @@ function generateRandomString(length) {
 async function makeUbiaRequest(body, url) {
     logDebug("Preparing request", { body, url });
 
+    // The login response's svcloc.api_dn tells the client which host authenticated calls
+    // actually belong on (confirmed live: "https://portal-uni-acc.ubiam.com") -- this
+    // previously always hardcoded "portal.ubianet.com" here, the same stale host the login
+    // endpoint itself used to use. Falls back to that old host only if no login has been
+    // stored yet (e.g. a .storedLogin.json written before this fix existed).
+    const apiBase = (global.userdata?.api_dn || 'https://portal.ubianet.com').replace(/\/$/, '');
+    const authority = apiBase.replace(/^https?:\/\//, '');
+
     const headers = {
         "method": "POST",
         "scheme": "https",
         "path": url,
-        "authority": "portal.ubianet.com",
+        "authority": authority,
         "accept": "*/*",
         "content-type": "application/json",
         "x-ubia-auth-usertoken": global.userdata?.token || ''
@@ -71,7 +91,7 @@ async function makeUbiaRequest(body, url) {
     logDebug("Request headers", headers);
 
     try {
-        const response = await axios.post(`https://portal.ubianet.com${url}`, body, { headers });
+        const response = await axios.post(`${apiBase}${url}`, body, { headers });
         logDebug("Received response", { status: response.status, data: response.data });
 
         if (response.data.code === 0) {
