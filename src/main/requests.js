@@ -201,24 +201,38 @@ async function LOGINrequest() {
         process.exit(1);
     }
 
-    // Define the request headers
+    // Host, path and body all confirmed against the real ubox Android app's actual login
+    // request, captured live via an HTTPS-intercepting proxy on 2026-09-09 -- the previous
+    // host ("portal.ubianet.com"), path ("/api/v3/login") and body shape here were stale;
+    // UBIA has since moved the login endpoint to "portal-uni.ubianet.com" at
+    // "/api/pub/account/login/v3", and the server appears to expect the fuller body shape
+    // below (missing fields weren't necessarily rejected outright, but match the real
+    // client exactly rather than guessing which ones matter).
     const headers = {
         "method": "POST",
         "scheme": "https",
-        "path": "/api/v3/login",
-        "authority": "portal.ubianet.com",
+        "path": "/api/pub/account/login/v3",
+        "authority": "portal-uni.ubianet.com",
         "accept": "*/*",
-        "content-type": "application/json"
+        "content-type": "application/json; charset=utf-8",
+        "user-agent": "ubox/1.1.368 samsung/9"
     };
 
     // Define the request body
     const body = {
         "account": email,
-        "password": password,
-        "lang": "en",
         "app": "ubox",
+        "app_version": "1.1.368",
+        "brand": "samsung",
         "device_token": generateRandomString(30), // Generate random 30-character string
-        "device_type": 2
+        "device_type": 1,
+        "hw_token": "fail",
+        "lang": "en",
+        "password": password,
+        "push_channel_tokens": [{ "channel_name": "honor", "token": "fail" }],
+        "regid_jg": "fail",
+        "regid_vivo": "fail",
+        "regid_xm": "fail"
     };
 
 
@@ -230,7 +244,7 @@ async function LOGINrequest() {
     });
 
     try {
-        const response = await axiosInstance.post('https://portal.ubianet.com/api/v3/login', body, { headers });
+        const response = await axiosInstance.post('https://portal-uni.ubianet.com/api/pub/account/login/v3', body, { headers });
         const data = response.data;
 
         if (data.code === 0) {
@@ -239,6 +253,10 @@ async function LOGINrequest() {
                 uuid: data.data.uuid,
                 token_valid_hours: data.data.token_valid_hours,
                 kuid: data.data.kuid,
+                // The login response itself tells the client which host subsequent
+                // authenticated calls should go to -- also stale/hardcoded elsewhere in
+                // this library today (makeUbiaRequest still posts to "portal.ubianet.com").
+                api_dn: data.data.svcloc?.api_dn,
                 login_time: new Date().toISOString(),
                 file_created_by_ubox_camera_api: 1
             };
@@ -250,6 +268,7 @@ async function LOGINrequest() {
         }
 
         console.error("Login failed:", data.msg);
+        console.error("Full response data:", JSON.stringify(data));
         process.exit(1);
     } catch (error) {
         if (error.response) {
