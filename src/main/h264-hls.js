@@ -41,6 +41,7 @@ const { logDebug } = require('./helpers.js');
 
 const HLS_ROOT = path.join(os.tmpdir(), 'h264-hls-cache');
 const IDLE_TIMEOUT_MS = 30_000;          // kill ffmpeg if nobody's requested a segment in this long
+const FORMAT_WAIT_TIMEOUT_MS = 5_000;    // how long to wait for the live session to learn its format
 const PLAYLIST_WAIT_TIMEOUT_MS = 8_000;  // how long to wait for the first playlist write
 const IDLE_SWEEP_INTERVAL_MS = 10_000;
 
@@ -121,7 +122,7 @@ function loadServerPort() {
 function buildSourceUrl(track) {
     const port = loadServerPort();
     const safeTrack = track || 'primary';
-    return `http://127.0.0.1:${port}/api/stream/live.h264?track=${encodeURIComponent(safeTrack)}`;
+    return `http://127.0.0.1:${port}/api/stream/live.h264?raw=1&track=${encodeURIComponent(safeTrack)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -140,6 +141,18 @@ const CANVAS_HEIGHT = Number(loadEnvValue('hls_canvas_height', '1080'));
 // ---------------------------------------------------------------------------
 // Codec detection (mirrors the H.264-vs-H.265-under-a-.h264-URL issue)
 // ---------------------------------------------------------------------------
+
+// The live session learns the format from the first keyframe. Using it avoids an
+// ffprobe pass, which has to wait for the stream to deliver enough data.
+async function liveStreamFormat() {
+    const deadline = Date.now() + FORMAT_WAIT_TIMEOUT_MS;
+    while (global.liveStreams?.status?.().session && Date.now() < deadline) {
+        const format = global.liveStreams.status().session?.streamFormat;
+        if (format) return format;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return null;
+}
 
 function detectCodec(sourceUrl) {
     return new Promise((resolve, reject) => {
@@ -182,7 +195,7 @@ async function startTrack(track) {
     }
 
     const sourceUrl = buildSourceUrl(track);
-    const codec = await detectCodec(sourceUrl);
+    const codec = await liveStreamFormat() || await detectCodec(sourceUrl);
     const inputFormat = codec === 'hevc' ? 'hevc' : 'h264';
 
     // Already H.264 -> just remux (cheap, minimal latency, and naturally
@@ -197,20 +210,25 @@ async function startTrack(track) {
     // its own level for that canvas automatically.
     const canvasFilter = `scale=${CANVAS_WIDTH}:${CANVAS_HEIGHT}:force_original_aspect_ratio=decrease,pad=${CANVAS_WIDTH}:${CANVAS_HEIGHT}:(ow-iw)/2:(oh-ih)/2,format=yuv420p`;
     const videoCodecArgs = (inputFormat === 'hevc')
-        ? ['-vf', canvasFilter, '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-profile:v', 'main', '-g', '50', '-sc_threshold', '0']
+        ? ['-vf', canvasFilter, '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-profile:v', 'main', '-force_key_frames', 'expr:gte(t,n_forced)', '-sc_threshold', '0']
         : ['-c:v', 'copy'];
+
+    // ffmpeg waits for this much data before it starts, which takes seconds on a
+    // low-bitrate camera. HEVC is decoded, so its parameters come from the first
+    // keyframe anyway. Copied H.264 needs them up front, so it keeps the leeway.
+    const probeArgs = (inputFormat === 'hevc')
+        ? ['-probesize', '32', '-analyzeduration', '0', '-fpsprobesize', '0', '-threads', '1']
+        : ['-probesize', '10M', '-analyzeduration', '5M'];
 
     const playlistPath = path.join(dir, 'index.m3u8');
     const segmentPattern = path.join(dir, 'seg_%d.ts');
 
     const args = [
         '-loglevel', 'warning',
-        // Give ffmpeg more leeway to find a clean access unit (valid SPS/PPS)
-        // before it locks in stream parameters, instead of grabbing whatever
-        // partial/corrupted data happens to be first off the wire.
-        '-probesize', '10M',
-        '-analyzeduration', '5M',
-        '-fflags', '+genpts+nobuffer+discardcorrupt',
+        ...probeArgs,
+        // No "nobuffer" here: it drops the frames read while probing, including
+        // the first keyframe, so HEVC decodes to grey until the next keyframe.
+        '-fflags', '+genpts+discardcorrupt',
         '-flags', 'low_delay',
         '-avioflags', 'direct',
         '-err_detect', 'ignore_err',
@@ -312,7 +330,7 @@ setInterval(() => {
             TRACKS.delete(track);
         }
     }
-}, IDLE_SWEEP_INTERVAL_MS);
+}, IDLE_SWEEP_INTERVAL_MS).unref(); // must not keep the process alive on its own
 
 function shutdownAll() {
     for (const [, state] of TRACKS.entries()) {

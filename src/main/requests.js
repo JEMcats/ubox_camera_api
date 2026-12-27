@@ -56,7 +56,9 @@ async function GETrequest(req, res) {
                 res.end(JSON.stringify({ error: 'Live stream manager is not available.' }));
                 return;
             }
-            return global.liveStreams.addH264Client(res, requestUrl.searchParams.get("track") || "primary");
+            return global.liveStreams.addH264Client(res, requestUrl.searchParams.get("track") || "primary", {
+                raw: requestUrl.searchParams.get("raw") === "1",
+            });
             break;
 
         case '/api/login/expires_in':
