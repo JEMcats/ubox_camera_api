@@ -1,6 +1,5 @@
 const fs = require('fs');
 const axios = require('axios');
-const https = require('https');
 const { makeUbiaRequest, hmacSha1Base64, generateRandomString, logDebug, json, readBody, normalizeUbiaStatusCode, writeUbiaJsonResponse, setRtspEnabled, setHlsEnabled, isRtspEnabled, isHlsEnabled, hoursAgo } = require('./helpers.js');
 const { isHlsRequest, handleHlsRequest } = require('./h264-hls.js');
 require('./h264-rtsp.js');
@@ -222,15 +221,8 @@ async function LOGINrequest() {
     };
 
 
-    // Create an axios instance that ignores SSL errors (only if necessary)
-    const axiosInstance = axios.create({
-        httpsAgent: new https.Agent({
-            rejectUnauthorized: false  // Allow SSL certificate bypass (use with caution)
-        })
-    });
-
     try {
-        const response = await axiosInstance.post('https://portal.ubianet.com/api/v3/login', body, { headers });
+        const response = await axios.post('https://portal.ubianet.com/api/v3/login', body, { headers });
         const data = response.data;
 
         if (data.code === 0) {
