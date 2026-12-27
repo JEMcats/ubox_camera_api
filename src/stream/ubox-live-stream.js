@@ -5,7 +5,12 @@ const crypto = require("crypto");
 const { Kcp } = require("kcpjs/dist/kcp");
 const { buildPacket, decodeDatagram, describeMsg, encodeP4P } = require("./p4p-codec");
 const { LiveMp4Muxer, extractAnnexB, parseNalUnits } = require("./live-mp4");
-const { buildWebCodecsCodecString, detectStreamFormat } = require("./video-codec");
+const {
+  buildWebCodecsCodecString,
+  detectStreamFormat,
+  isDecodeStart,
+  startsKeyframeGroup,
+} = require("./video-codec");
 
 const DISCOVERY_SERVERS = [
   "175.178.248.245",
@@ -465,13 +470,13 @@ class UBoxLiveStreamManager {
     this.session.addMp4Client(res);
   }
 
-  addH264Client(res, track = "primary") {
+  addH264Client(res, track = "primary", options = {}) {
     if (!this.session) {
       res.writeHead(409, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
       res.end(JSON.stringify({ error: "Live decoder is not running." }));
       return;
     }
-    this.session.addH264Client(res, track);
+    this.session.addH264Client(res, track, options);
   }
 
   emit(event, detail = {}) {
@@ -704,8 +709,8 @@ class UBoxLiveStreamSession {
     this.mp4Clients = new Set();
     this.mp4Backlog = [];
     this.h264Tracks = new Map([
-      ["primary", { clients: new Set(), backlog: [], frames: 0 }],
-      ["secondary", { clients: new Set(), backlog: [], frames: 0 }],
+      ["primary", { clients: new Set(), backlog: [], frames: 0, decodable: false }],
+      ["secondary", { clients: new Set(), backlog: [], frames: 0, decodable: false }],
     ]);
     this.counters = {
       rx: 0,
@@ -914,19 +919,21 @@ class UBoxLiveStreamSession {
     this.counters.h264Clients = [...this.h264Tracks.values()].reduce((sum, state) => sum + state.clients.size, 0);
   }
 
-  addH264Client(res, track = "primary") {
+  // Frames carry a length prefix unless raw is set. ffmpeg needs raw: it can read
+  // a prefix such as 00 00 01 40 as the start of a frame.
+  addH264Client(res, track = "primary", { raw = false } = {}) {
     const state = this.h264Track(track);
     res.writeHead(200, {
       "content-type": "application/octet-stream",
       "cache-control": "no-store",
       connection: "keep-alive",
-      "x-stream-format": "uint32be-length-prefixed-annexb-h264",
+      "x-stream-format": raw ? "annexb" : "uint32be-length-prefixed-annexb-h264",
       "x-stream-track": track,
     });
-    const client = { res, track };
+    const client = { res, track, raw };
     state.clients.add(client);
     this.updateH264ClientCounter();
-    for (const frame of state.backlog) res.write(framePacket(frame));
+    for (const frame of state.backlog) res.write(raw ? frame : framePacket(frame));
     this.manager.emit("h264-client-connected", { track, clients: state.clients.size, backlog: state.backlog.length });
     res.on("close", () => {
       state.clients.delete(client);
@@ -2196,12 +2203,18 @@ class UBoxLiveStreamSession {
   broadcastH264(annexB, track = "primary") {
     this.lastH264At = Date.now();
     const state = this.h264Track(track);
+    // Frames ahead of the first keyframe cannot be decoded and show up as grey.
+    if (!state.decodable && !isDecodeStart(annexB, this.streamFormat)) return;
+    state.decodable = true;
+    // Viewers start from the backlog: begin it at the latest keyframe, so they
+    // get a picture at once and are not behind live.
+    if (startsKeyframeGroup(annexB, this.streamFormat)) state.backlog = [];
     state.backlog.push(annexB);
     state.backlog = state.backlog.slice(-450);
     const packet = framePacket(annexB);
     for (const client of [...state.clients]) {
       try {
-        client.res.write(packet);
+        client.res.write(client.raw ? annexB : packet);
       } catch {
         state.clients.delete(client);
       }
@@ -2243,6 +2256,7 @@ class UBoxLiveStreamSession {
 
 module.exports = {
   UBoxLiveStreamManager,
+  UBoxLiveStreamSession,
   getDeviceIdentity,
   parseInnerRecord,
   parseKcpSegments,
